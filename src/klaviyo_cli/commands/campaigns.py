@@ -445,6 +445,11 @@ def patch_campaign(ctx, campaign_id, date_val, time_val, include_ids, exclude_id
         # Work out the send setting before writing anything, so a missing date
         # doesn't leave the audiences changed and the send setting not.
         if set_strategy:
+            if _is_ab(view):
+                raise click.ClickException(
+                    f"Campaign {view['id']} is an A/B test. Changing its send time here turns the "
+                    f"test into a plain send. Use: klaviyo reschedule {view['id']} --date MM-DD-YYYY "
+                    "--time 'H:MM AM TZ' (that schedules it too).")
             if view["status"] == "scheduled":
                 raise click.ClickException(
                     f"Campaign {view['id']} is Scheduled. To change its send time or gradual "
@@ -497,6 +502,33 @@ def patch_campaign(ctx, campaign_id, date_val, time_val, include_ids, exclude_id
 # ---------------------------------------------------------------------------
 
 
+def _is_ab(view: dict) -> bool:
+    return bool(view.get("ab_test")) or len(view.get("variations") or []) > 1
+
+
+def _schedule_ab(call, view: dict, when: str) -> dict:
+    """Schedule an A/B test email through the message schedule endpoint (Klaviyo
+    refuses campaign-send-jobs for experiments) and check it's still a test.
+    Returns the read-back view; reverts to Draft and raises if the test didn't survive."""
+    local = (view.get("send_strategy") or "").endswith("local_timezone")
+    call("POST", "/api/campaign-message-schedule/", body={"data": {
+        "type": "campaign-message-schedule",
+        "attributes": {"strategy": "local_timezone" if local else "static", "send_time": when},
+        "relationships": {"campaign-message": {"data": {"type": "campaign-message",
+                                                        "id": view["id"]}}},
+    }})
+    after = _get_message(call, view["id"])
+    if after["status"] != "scheduled" or \
+            not (after.get("send_strategy") or "").startswith("content_variation"):
+        if after["status"] == "scheduled":
+            _revert_to_draft(call, view["id"])
+        raise click.ClickException(
+            f"Klaviyo didn't keep campaign {view['id']} as a scheduled A/B test (status "
+            f"{_status_label(after['status'])}, send strategy {after.get('send_strategy')}). "
+            "It's back in Draft. Check it in the Klaviyo UI.")
+    return after
+
+
 @main.command("schedule")
 @click.argument("campaign_id")
 @click.pass_context
@@ -505,7 +537,21 @@ def schedule(ctx, campaign_id):
     use_json = ctx.obj["json"]
     try:
         call = ctx.obj["call"]
-        mid = _load(call, campaign_id)["id"]
+        view = _load(call, campaign_id)
+        mid = view["id"]
+        if _is_ab(view):
+            when = view["send_time"]
+            if not when or _in_past(when):
+                raise click.ClickException(
+                    f"Campaign {mid} is an A/B test with send time {when or 'not set'}. Set a "
+                    f"future time with: klaviyo reschedule {mid} --date MM-DD-YYYY --time 'H:MM AM TZ'")
+            after = _schedule_ab(call, view, when)
+            if use_json:
+                output({"id": mid, "status": "Scheduled", "send_time": after["send_time"],
+                        "ab_test": after.get("ab_test")}, use_json=True)
+            else:
+                print(f"Campaign {mid} scheduled for {after['send_time']} as an A/B test (verified).")
+            return
         # Sends at the draft's planned date, which only LEGACY_REVISION knows.
         payload = {"data": {"type": "campaign-send-job", "id": mid}}
         data = call("POST", "/api/campaign-send-jobs/", body=payload, revision=LEGACY_REVISION)
@@ -610,6 +656,23 @@ def reschedule(ctx, campaign_id, date_val, time_val, throttle):
             raise click.UsageError(
                 f"Its send time {when} is in the past; scheduling it would send right away. "
                 "Add --date and --time.")
+        if _is_ab(view):
+            if throttle:
+                raise click.ClickException(
+                    f"Campaign {view['id']} is an A/B test; gradual sending can't be set on "
+                    "A/B tests here.")
+            if view["status"] == "scheduled":
+                _revert_to_draft(call, view["id"])
+            after = _schedule_ab(call, view, when)
+            if use_json:
+                output({"id": view["id"], "status": "Scheduled", "old_send_time": old_time,
+                        "send_time": after["send_time"], "ab_test": after.get("ab_test")},
+                       use_json=True)
+            else:
+                print(f"Rescheduled {view['name'] or view['id']} as an A/B test (verified).")
+                print(f"  Was: {old_time}")
+                print(f"  Now: {after['send_time']}")
+            return
         pct = _resolve_throttle(throttle, current)
         if view["status"] == "scheduled":
             _revert_to_draft(call, view["id"])

@@ -888,3 +888,131 @@ def test_message_view_carries_ab_test_and_variation_names():
     view = _message_view(resp)
     assert view["ab_test"]["winner_metric"] == "clicks_unique"
     assert view["variations"][0]["name"] == "Variation A"
+
+
+# ---------------------------------------------------------------------------
+# A/B test emails: Klaviyo refuses campaign-send-jobs for them ("Scheduling
+# campaigns with experiments is not supported via the API"), and a legacy date
+# PATCH flips them back to a plain send. The message schedule endpoint works.
+# ---------------------------------------------------------------------------
+
+AB = {"winner_metric": "clicks_unique", "winner_percentage": 0, "winner_wait_hours": 24}
+
+
+def _ab(status="draft", send_time="2027-03-01T15:00:00+00:00", strategy="content_variation"):
+    return _message(status=status, send_time=send_time, ab_test=AB, send_strategy=strategy,
+                    variations=[_variation(vid="VA"), _variation(vid="VB")])
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_ab_email_uses_message_schedule_endpoint(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), [_ab(), _ab(status="scheduled")]),
+        (("POST", "/api/campaign-message-schedule/"), {"data": {"id": "MSG1"}}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code == 0, result.output
+    assert not any(c[1].startswith("/api/campaign-send-jobs") for c in calls)
+    body = [c[2] for c in calls if c[0] == "POST"][0]["data"]
+    assert body["type"] == "campaign-message-schedule"
+    assert body["attributes"] == {"strategy": "static", "send_time": "2027-03-01T15:00:00+00:00"}
+    assert body["relationships"]["campaign-message"]["data"]["id"] == "MSG1"
+    assert "A/B test" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_ab_email_keeps_recipients_local_time(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), [
+            _ab(strategy="content_variation_local_timezone"),
+            _ab(status="scheduled", strategy="content_variation_local_timezone")]),
+        (("POST", "/api/campaign-message-schedule/"), {"data": {"id": "MSG1"}}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code == 0, result.output
+    body = [c[2] for c in calls if c[0] == "POST"][0]["data"]
+    assert body["attributes"]["strategy"] == "local_timezone"
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_ab_email_reverts_when_the_test_did_not_survive(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), [_ab(), _ab(status="scheduled", strategy="static")]),
+        (("POST", "/api/campaign-message-schedule/"), {"data": {"id": "MSG1"}}),
+        (("PATCH", "/api/campaign-message-schedule/MSG1/"), {}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code != 0
+    revert = [c for c in calls if c[0] == "PATCH"]
+    assert revert and revert[0][2]["data"]["attributes"]["action"] == "revert"
+    assert "Draft" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_ab_email_refuses_a_past_send_time(mock_build):
+    ctx_obj, calls = _api([(("GET", "/api/campaign-messages/MSG1/"),
+                            _ab(send_time="2020-01-01T15:00:00+00:00"))])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code != 0
+    assert all(c[0] == "GET" for c in calls)
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_reschedule_ab_test_skips_the_legacy_date_and_uses_message_schedule(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), [
+            _ab(status="scheduled"),
+            _ab(status="scheduled", send_time="2027-03-08T16:30:00+00:00")]),
+        (("GET", "/api/campaigns/MSG1/"), _strategy("ab_test_campaign")),
+        (("PATCH", "/api/campaign-message-schedule/MSG1/"), {}),
+        (("POST", "/api/campaign-message-schedule/"), {"data": {"id": "MSG1"}}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["reschedule", "MSG1", "--date", "03-08-2027",
+                                       "--time", "11:30 AM EST"])
+    assert result.exit_code == 0, result.output
+    writes = [(c[0], c[1]) for c in calls if c[0] != "GET"]
+    assert writes == [("PATCH", "/api/campaign-message-schedule/MSG1/"),
+                      ("POST", "/api/campaign-message-schedule/")]
+    body = [c[2] for c in calls if c[0] == "POST"][0]["data"]
+    assert body["attributes"]["send_time"] == "2027-03-08T11:30:00-05:00"
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_reschedule_ab_test_refuses_gradual_sending(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _ab(status="scheduled")),
+        (("GET", "/api/campaigns/MSG1/"), _strategy("ab_test_campaign")),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["reschedule", "MSG1", "--throttle", "25"])
+    assert result.exit_code != 0
+    assert "A/B" in result.output
+    assert all(c[0] == "GET" for c in calls)
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_patch_campaign_date_refuses_ab_test_and_points_to_reschedule(mock_build):
+    ctx_obj, calls = _api([(("GET", "/api/campaign-messages/MSG1/"), _ab())])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["patch-campaign", "MSG1", "--date", "03-08-2027",
+                                       "--time", "11:30 AM EST"])
+    assert result.exit_code != 0
+    assert "reschedule" in result.output
+    assert all(c[0] == "GET" for c in calls)
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_patch_campaign_audiences_still_work_on_ab_test(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _ab()),
+        (("PATCH", "/api/campaign-audiences/AUD1/"), {"data": {"id": "AUD1"}}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["patch-campaign", "MSG1", "--include", "LIST1"])
+    assert result.exit_code == 0, result.output
+    assert [c[1] for c in calls if c[0] == "PATCH"] == ["/api/campaign-audiences/AUD1/"]
