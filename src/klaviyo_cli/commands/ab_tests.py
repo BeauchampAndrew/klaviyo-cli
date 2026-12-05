@@ -19,7 +19,7 @@ import click
 from .._util import _find_placed_order_metric, output
 from ..cli import main
 from ..transport import APIError, AuthError, confirmed_delete
-from .campaigns import _get_message, _load, _status_label
+from .campaigns import _get_message, _legacy_send_strategy, _load, _status_label
 
 WINNER_METRICS = {"clicks": "clicks_unique", "orders": "placed_orders_unique"}
 METRIC_WORDS = {"clicks_unique": "clicks", "placed_orders_unique": "orders",
@@ -50,7 +50,7 @@ def _rollback(call, variation_id: str) -> list[str]:
     try:
         with confirmed_delete(path):
             call("DELETE", path)
-    except (AuthError, APIError):
+    except Exception:  # API or network: either way it's still there
         return [variation_id]
     return []
 
@@ -118,6 +118,11 @@ def ab_test(ctx, campaign_id, template_id, subject, preview, variation_name, win
         if len(variations) > 1:
             raise click.ClickException(
                 f"Campaign {mid} is already an A/B test with {len(variations)} versions.")
+        if not _legacy_send_strategy(call, mid, strict=True).get("datetime"):
+            raise click.ClickException(
+                f"Campaign {mid} has no planned send time. Set it before adding version B "
+                f"(an A/B test keeps the time it has): klaviyo patch-campaign {mid} "
+                "--date MM-DD-YYYY --time 'H:MM AM TZ'")
         a = variations[0]
         details = {"channel": "email", "template_id": template_id, "subject": subject}
         a_preview = preview if preview is not None else a.get("preview_text")
@@ -163,7 +168,7 @@ def ab_test(ctx, campaign_id, template_id, subject, preview, variation_name, win
             }})
             after = _get_message(call, mid)
             problem = _problem(after, vid, subject, template_id, settings)
-        except (AuthError, APIError) as e:
+        except Exception as e:  # API or network: version B exists, so always roll back
             problem = f"Setting up the test failed: {e}"
         if problem:
             left = _rollback(call, vid)
@@ -349,9 +354,12 @@ def ab_results(ctx, campaign_ids, conversion_metric):
     use_json = ctx.obj["json"]
     call = ctx.obj["call"]
     try:
-        views = []
+        views, seen = [], set()
         for cid in campaign_ids:
             view = _load(call, cid)
+            if view["id"] in seen:  # same test twice (or container + message): count once
+                continue
+            seen.add(view["id"])
             if not view.get("ab_test") and len(view["variations"]) < 2:
                 raise click.ClickException(f"{view['id']} is not an A/B test.")
             if view["status"] != "sent":
@@ -394,10 +402,23 @@ def ab_results(ctx, campaign_ids, conversion_metric):
         campaigns = []
         for view in views:
             versions = _match_rows(view, rows[view["id"]])
+            got = {v["label"] for v in versions}
+            no_data = [{"label": _label(v.get("name"), i), "subject": v.get("subject")}
+                       for i, v in enumerate(view["variations"])
+                       if _label(v.get("name"), i) not in got]
+            # The report adds the winner send to the winning version, so with
+            # one the versions aren't a fair comparison.
+            winner_send = bool((view.get("ab_test") or {}).get("winner_percentage"))
             campaigns.append({"id": view["id"], "name": view["name"],
                               "sent": sent[view["id"]].isoformat(), "ab_test": view.get("ab_test"),
-                              "versions": versions, "verdicts": _verdicts(versions)})
-        pooled = _pool(campaigns) if len(campaigns) > 1 else None
+                              "versions": versions, "no_data": no_data,
+                              "winner_send": winner_send,
+                              "verdicts": [] if winner_send else _verdicts(versions)})
+        clean = [c for c in campaigns if not c["winner_send"]]
+        left_out = [c["id"] for c in campaigns if c["winner_send"]]
+        pooled = None
+        if len(campaigns) > 1 and len(clean) > 1:
+            pooled = {**_pool(clean), "left_out": left_out}
 
         if use_json:
             output({"campaigns": campaigns, "pooled": pooled}, use_json=True)
@@ -407,6 +428,13 @@ def ab_results(ctx, campaign_ids, conversion_metric):
             if c["ab_test"]:
                 print(f"  {_settings_words(c['ab_test'])}")
             _print_table(c["versions"])
+            for v in c["no_data"]:
+                print(f"  Warning: Klaviyo returned no numbers for version {v['label']} "
+                      f"({v['subject'] or 'no subject'}).")
+            if c["winner_send"]:
+                rest = c["ab_test"]["winner_percentage"]
+                print(f"  No verdict: the winning version's numbers include the winner send to "
+                      f"the other {rest}% of the list, so the versions aren't a fair comparison.")
             _print_verdicts(c["versions"], c["verdicts"])
             print()
         if pooled:
@@ -415,5 +443,10 @@ def ab_results(ctx, campaign_ids, conversion_metric):
             _print_verdicts(pooled["versions"], pooled["verdicts"])
             for line in pooled["mismatched"]:
                 print(f"  Warning: not the same versions as the other tests: {line}")
+            if pooled["left_out"]:
+                print(f"  Left out (winner send mixed in): {', '.join(pooled['left_out'])}")
+        elif len(campaigns) > 1:
+            print("No pooled totals: tests with a winner send are left out, and fewer than 2 "
+                  "tests are left.")
     except (AuthError, APIError) as e:
         raise click.ClickException(str(e))

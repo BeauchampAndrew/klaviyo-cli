@@ -503,7 +503,16 @@ def patch_campaign(ctx, campaign_id, date_val, time_val, include_ids, exclude_id
 
 
 def _is_ab(view: dict) -> bool:
-    return bool(view.get("ab_test")) or len(view.get("variations") or []) > 1
+    # By versions only: A/B settings can outlive a removed version B, and one
+    # version sends as a plain email whatever the settings say.
+    return len(view.get("variations") or []) > 1
+
+
+def _same_time(a: str | None, b: str | None) -> bool:
+    try:
+        return datetime.fromisoformat(a) == datetime.fromisoformat(b)
+    except (TypeError, ValueError):
+        return False
 
 
 def _schedule_ab(call, view: dict, when: str) -> dict:
@@ -518,15 +527,26 @@ def _schedule_ab(call, view: dict, when: str) -> dict:
                                                         "id": view["id"]}}},
     }})
     after = _get_message(call, view["id"])
-    if after["status"] != "scheduled" or \
-            not (after.get("send_strategy") or "").startswith("content_variation"):
-        if after["status"] == "scheduled":
+    is_test = (after.get("send_strategy") or "").startswith("content_variation")
+    if after["status"] == "scheduled" and is_test and _same_time(after["send_time"], when):
+        return after
+    if after["status"] == "scheduled" and is_test:
+        what = f"for {when}: it reads back {after['send_time']}"
+    else:
+        what = (f"as a scheduled A/B test (status {_status_label(after['status'])}, send "
+                f"strategy {after.get('send_strategy')})")
+    if after["status"] == "scheduled":
+        try:
             _revert_to_draft(call, view["id"])
-        raise click.ClickException(
-            f"Klaviyo didn't keep campaign {view['id']} as a scheduled A/B test (status "
-            f"{_status_label(after['status'])}, send strategy {after.get('send_strategy')}). "
-            "It's back in Draft. Check it in the Klaviyo UI.")
-    return after
+        except Exception as e:  # API or network
+            plain = "" if is_test else " as a plain send"
+            raise click.ClickException(
+                f"Klaviyo didn't schedule campaign {view['id']} {what}, and taking it back to "
+                f"Draft failed ({e}). It's still scheduled{plain} for {after['send_time']}: "
+                "fix it in the Klaviyo UI now.")
+    raise click.ClickException(
+        f"Klaviyo didn't schedule campaign {view['id']} {what}. It's back in Draft. "
+        "Check it in the Klaviyo UI.")
 
 
 @main.command("schedule")
@@ -663,7 +683,15 @@ def reschedule(ctx, campaign_id, date_val, time_val, throttle):
                     "A/B tests here.")
             if view["status"] == "scheduled":
                 _revert_to_draft(call, view["id"])
-            after = _schedule_ab(call, view, when)
+            try:
+                after = _schedule_ab(call, view, when)
+            except APIError as e:
+                if view["status"] != "scheduled":
+                    raise
+                raise click.ClickException(
+                    f"Campaign {view['id']} is back in Draft (was scheduled for {old_time}), but "
+                    f"scheduling it for {when} failed: {e}. Fix that, then run: klaviyo "
+                    f"reschedule {view['id']} --date MM-DD-YYYY --time 'H:MM AM TZ'")
             if use_json:
                 output({"id": view["id"], "status": "Scheduled", "old_send_time": old_time,
                         "send_time": after["send_time"], "ab_test": after.get("ab_test")},

@@ -1,14 +1,19 @@
 """ab-test and ab-results: campaign A/B tests through the 2026-10-15 API."""
 
+import json
+
 from unittest.mock import patch
 
 from click.testing import CliRunner
 
 from klaviyo_cli.cli import main
 from klaviyo_cli.transport import APIError
-from tests.test_campaigns import _api, _message, _variation
+import requests
+
+from tests.test_campaigns import _api, _message, _no_strategy, _strategy, _variation
 
 CLICKS_EVEN = {"winner_metric": "clicks_unique", "winner_percentage": 0, "winner_wait_hours": 24}
+PLANNED = _strategy("static", "2027-03-01T15:00:00+00:00")
 
 
 def _a(**details):
@@ -31,9 +36,10 @@ def _tested(ab_test=CLICKS_EVEN, variations=None, strategy="content_variation"):
                     send_strategy=strategy)
 
 
-def _routes(read_back=None, variation_post=None, patch_resp=None, delete_resp=None):
+def _routes(read_back=None, variation_post=None, patch_resp=None, delete_resp=None, planned=None):
     return [
         (("GET", "/api/campaign-messages/MSG1/"), [_draft(), read_back or _tested()]),
+        (("GET", "/api/campaigns/MSG1/"), planned if planned is not None else PLANNED),
         (("POST", "/api/campaign-variations/"), variation_post or {"data": {"id": "VB"}}),
         (("PATCH", "/api/campaign-messages/MSG1/"), patch_resp if patch_resp is not None else {}),
         (("DELETE", "/api/campaign-variations/VB/"), delete_resp if delete_resp is not None else {}),
@@ -242,7 +248,7 @@ def test_label_from_names_and_position():
 
 def test_click_verdict():
     assert _click_verdict(300, 10000, 200, 10000)["verdict"] == "real difference"
-    assert _click_verdict(99, 9644, 97, 9659)["verdict"] == "too close to call"
+    assert _click_verdict(120, 10000, 118, 10000)["verdict"] == "too close to call"
     assert _click_verdict(10, 500, 20, 500)["verdict"] == "too small to read"
     assert _click_verdict(50, 0, 40, 1000) == {"verdict": "too small to read", "p": None}
 
@@ -418,3 +424,112 @@ def test_ab_results_never_asks_for_a_campaign_twice_when_windows_touch(mock_buil
     import json
     pooled = {v["label"]: v for v in json.loads(result.output)["pooled"]["versions"]}
     assert pooled["A"]["delivered"] == 30000
+
+
+# ---------------------------------------------------------------------------
+# Final review fixes
+# ---------------------------------------------------------------------------
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_test_refuses_a_draft_with_no_planned_send_time(mock_build):
+    result, calls = _run(mock_build, _routes(planned=_no_strategy()), BASE)
+    assert result.exit_code != 0
+    assert "patch-campaign" in result.output
+    assert all(c[0] == "GET" for c in calls)
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_test_rolls_back_on_a_network_error(mock_build):
+    result, calls = _run(mock_build, _routes(patch_resp=requests.exceptions.ReadTimeout("timed out")),
+                         BASE)
+    assert result.exit_code != 0
+    assert ("DELETE", "/api/campaign-variations/VB/") in [(c[0], c[1]) for c in calls]
+    assert "rolled back" in result.output
+    assert "timed out" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_test_names_leftover_when_rollback_hits_a_network_error(mock_build):
+    result, calls = _run(mock_build, _routes(
+        patch_resp=APIError("boom"), delete_resp=requests.exceptions.ConnectionError("offline")), BASE)
+    assert result.exit_code != 0
+    assert "VB" in result.output
+    assert "delete by hand" in result.output
+
+
+def _winner_send(mid, sent="2026-03-10T15:00:00+00:00"):
+    return _sent(mid=mid, sent=sent, ab_test={"winner_metric": "clicks_unique",
+                                              "winner_percentage": 80, "winner_wait_hours": 4})
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_winner_send_gets_no_verdict(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _winner_send("MSG1")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*ROWS_1)),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["ab-results", "MSG1"])
+    assert result.exit_code == 0, result.output
+    assert "winner send" in result.output
+    assert "real difference" not in result.output
+    assert "too close to call" not in result.output
+    mock_build.return_value = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _winner_send("MSG1")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*ROWS_1)),
+    ])[0]
+    data = json.loads(CliRunner().invoke(main, ["--json", "ab-results", "MSG1"]).output)
+    assert data["campaigns"][0]["verdicts"] == []
+    assert data["campaigns"][0]["winner_send"] is True
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_pooled_leaves_out_winner_send_tests(mock_build):
+    rows = ROWS_1 + tuple(_row(m, v, n, 10000, 300, 20, 2000.0) for m in ("MSG2", "MSG3")
+                          for v, n in (("VA", "Variation A"), ("VB", "Variation B")))
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _sent("MSG1")),
+        (("GET", "/api/campaign-messages/MSG2/"), _sent("MSG2")),
+        (("GET", "/api/campaign-messages/MSG3/"), _winner_send("MSG3")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*rows)),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["--json", "ab-results", "MSG1", "MSG2", "MSG3"])
+    assert result.exit_code == 0, result.output
+    pooled = json.loads(result.output)["pooled"]
+    assert pooled["tests"] == 2
+    assert pooled["left_out"] == ["MSG3"]
+    assert {v["label"]: v["delivered"] for v in pooled["versions"]} == {"A": 20000, "B": 20000}
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_flags_a_version_with_no_numbers(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _sent("MSG1")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(ROWS_1[0])),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["ab-results", "MSG1"])
+    assert result.exit_code == 0, result.output
+    assert "no numbers for version B" in result.output
+    assert "Short version" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_same_campaign_twice_counts_once(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _sent("MSG1")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*ROWS_1)),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["--json", "ab-results", "MSG1", "MSG1"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert len(data["campaigns"]) == 1
+    assert data["pooled"] is None

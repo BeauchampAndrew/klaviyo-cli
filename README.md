@@ -73,7 +73,7 @@ Uses API revision `2026-10-15`, where a campaign is a container of messages and 
 | `campaign-performance` | Show campaign revenue and engagement metrics |
 | `metrics` | Show sent campaigns for a client within a date window |
 
-A/B tests: a test is one campaign message with two or more email variations plus A/B settings. Klaviyo can pick a winner by clicks, opens or orders, not revenue; `ab-test` offers clicks (the default) and orders. `test-send` sends every version. Klaviyo refuses the usual scheduling call for A/B tests, so `schedule` and `reschedule` schedule them through the message schedule endpoint and check the test survived. Change an A/B test's send time with `reschedule`, not `patch-campaign`: a draft's planned-date write turns the test into a plain send, so `patch-campaign` refuses it.
+A/B tests: a test is one campaign message with two or more email variations plus A/B settings. Klaviyo can pick a winner by clicks, opens or orders, not revenue; `ab-test` offers clicks (the default) and orders. `test-send` sends every version. Klaviyo refuses the usual scheduling call for A/B tests, so `schedule` and `reschedule` schedule them through the message schedule endpoint and check the test survived. Set the planned send time with `patch-campaign --date --time` before `ab-test` (it refuses a draft without one), and change it afterwards with `reschedule`: on an A/B test a planned-date write turns the test into a plain send, so `patch-campaign` refuses it. In `ab-results`, a test that sent the winner to the rest of the list gets no verdict and stays out of the pooled totals, because Klaviyo counts the winner send in the winning version's numbers.
 
 ### Segments
 | Command | Description |

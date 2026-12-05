@@ -1016,3 +1016,62 @@ def test_patch_campaign_audiences_still_work_on_ab_test(mock_build):
     result = CliRunner().invoke(main, ["patch-campaign", "MSG1", "--include", "LIST1"])
     assert result.exit_code == 0, result.output
     assert [c[1] for c in calls if c[0] == "PATCH"] == ["/api/campaign-audiences/AUD1/"]
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_reschedule_ab_test_says_back_in_draft_when_scheduling_fails(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), _ab(status="scheduled")),
+        (("GET", "/api/campaigns/MSG1/"), _strategy("ab_test_campaign")),
+        (("PATCH", "/api/campaign-message-schedule/MSG1/"), {}),
+        (("POST", "/api/campaign-message-schedule/"),
+         APIError("Send time must be at least 24 hours in the future")),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["reschedule", "MSG1", "--date", "03-08-2027",
+                                       "--time", "11:30 AM EST"])
+    assert result.exit_code != 0
+    assert "back in Draft" in result.output
+    assert "2027-03-01T15:00:00+00:00" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_ab_email_says_still_scheduled_when_revert_fails(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), [_ab(), _ab(status="scheduled", strategy="static")]),
+        (("POST", "/api/campaign-message-schedule/"), {"data": {"id": "MSG1"}}),
+        (("PATCH", "/api/campaign-message-schedule/MSG1/"), APIError("server error")),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code != 0
+    assert "still scheduled" in result.output
+    assert "plain send" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_ab_email_reverts_when_send_time_moved(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"), [
+            _ab(), _ab(status="scheduled", send_time="2027-03-01T20:00:00+00:00")]),
+        (("POST", "/api/campaign-message-schedule/"), {"data": {"id": "MSG1"}}),
+        (("PATCH", "/api/campaign-message-schedule/MSG1/"), {}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code != 0
+    assert [c[2]["data"]["attributes"]["action"] for c in calls if c[0] == "PATCH"] == ["revert"]
+    assert "2027-03-01T20:00:00+00:00" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_schedule_one_version_with_leftover_ab_settings_is_a_plain_send(mock_build):
+    ctx_obj, calls = _api([
+        (("GET", "/api/campaign-messages/MSG1/"),
+         _message(send_time="2027-03-01T15:00:00+00:00", ab_test=AB)),
+        (("POST", "/api/campaign-send-jobs/"), {"data": {"id": "MSG1"}}),
+    ])
+    mock_build.return_value = ctx_obj
+    result = CliRunner().invoke(main, ["schedule", "MSG1"])
+    assert result.exit_code == 0, result.output
+    assert any(c[1].startswith("/api/campaign-send-jobs") for c in calls)
