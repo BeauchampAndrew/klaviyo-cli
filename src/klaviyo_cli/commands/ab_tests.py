@@ -9,9 +9,14 @@ winner by unique clicks, opens or placed orders, never by revenue; this CLI
 offers clicks (the default) and orders.
 """
 
+import json as json_module
+import math
+import re
+from datetime import datetime, timedelta, timezone
+
 import click
 
-from .._util import output
+from .._util import _find_placed_order_metric, output
 from ..cli import main
 from ..transport import APIError, AuthError, confirmed_delete
 from .campaigns import _get_message, _load, _status_label
@@ -180,5 +185,235 @@ def ab_test(ctx, campaign_id, template_id, subject, preview, variation_name, win
         print(f"  {_settings_words(after['ab_test'])}")
         print(f"Test both versions: klaviyo test-send {mid} --to you@example.com")
         print(f"Schedule it: klaviyo schedule {mid}")
+    except (AuthError, APIError) as e:
+        raise click.ClickException(str(e))
+
+
+# ---------------------------------------------------------------------------
+# ab-results
+# ---------------------------------------------------------------------------
+
+LETTERS = "ABCDEFGH"
+MIN_CLICKS = 30          # fewer unique clicks than this in a version: too small to read
+REPORT_CHUNK = 100       # Klaviyo: at most 100 IDs in one contains-any filter
+WINDOW_DAYS = 360        # a report's timeframe can be at most a year (padding included)
+REPORT_STATS = ["recipients", "delivered", "clicks_unique", "conversion_uniques",
+                "conversion_value", "revenue_per_recipient"]
+_LABEL_RE = re.compile(r"(?:variation|version)\s+([a-z])\s*$", re.IGNORECASE)
+
+
+def _label(variation_name: str | None, index: int) -> str:
+    """'... Variation B' / 'Version B' / 'B' -> 'B'; anything else -> by position."""
+    name = (variation_name or "").strip()
+    m = _LABEL_RE.search(name)
+    if m:
+        return m.group(1).upper()
+    if len(name) == 1 and name.isalpha():
+        return name.upper()
+    return LETTERS[index] if index < len(LETTERS) else str(index + 1)
+
+
+def _click_verdict(a_clicks: int, a_delivered: int, b_clicks: int, b_delivered: int) -> dict:
+    """Is the click-rate gap between two versions real? Pooled two-proportion z-test."""
+    if not a_delivered or not b_delivered or min(a_clicks, b_clicks) < MIN_CLICKS:
+        return {"verdict": "too small to read", "p": None}
+    pooled = (a_clicks + b_clicks) / (a_delivered + b_delivered)
+    se = math.sqrt(pooled * (1 - pooled) * (1 / a_delivered + 1 / b_delivered))
+    if se == 0:
+        return {"verdict": "too close to call", "p": 1.0}
+    z = (a_clicks / a_delivered - b_clicks / b_delivered) / se
+    p = math.erfc(abs(z) / math.sqrt(2))
+    return {"verdict": "real difference" if p < 0.05 else "too close to call", "p": p}
+
+
+def _report_windows(send_times: list[datetime], now: datetime) -> list[tuple[datetime, datetime]]:
+    """Group send times into report timeframes of at most a year each."""
+    windows, group = [], []
+    for t in sorted(send_times):
+        if group and t - group[0] > timedelta(days=WINDOW_DAYS):
+            windows.append(group)
+            group = []
+        group.append(t)
+    if group:
+        windows.append(group)
+    return [(g[0] - timedelta(days=1), min(g[-1] + timedelta(days=2), now)) for g in windows]
+
+
+def _parse_time(iso: str) -> datetime:
+    t = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _version(label, variation_id, subject, stats) -> dict:
+    delivered = int(stats.get("delivered") or 0)
+    recipients = int(stats.get("recipients") or 0)
+    clicks = int(stats.get("clicks_unique") or 0)
+    revenue = float(stats.get("conversion_value") or 0)
+    return {"label": label, "variation_id": variation_id, "subject": subject,
+            "recipients": recipients, "delivered": delivered, "clicks_unique": clicks,
+            "click_rate": clicks / delivered if delivered else None,
+            "orders": int(stats.get("conversion_uniques") or 0), "revenue": revenue,
+            "revenue_per_recipient": revenue / recipients if recipients else None}
+
+
+def _match_rows(view: dict, rows: list[dict]) -> list[dict]:
+    """Report rows -> versions, matched by variation ID, else by label from the names."""
+    labelled = [(_label(v.get("name"), i), v) for i, v in enumerate(view["variations"])]
+    by_id = {v.get("id"): (lab, v) for lab, v in labelled}
+    by_label = {lab: (lab, v) for lab, v in labelled}
+    versions = []
+    for i, row in enumerate(rows):
+        g = row.get("groupings") or {}
+        hit = by_id.get(g.get("variation")) or by_label.get(_label(g.get("variation_name"), i))
+        label, variation = hit if hit else (_label(g.get("variation_name"), i), {})
+        versions.append(_version(label, g.get("variation"), variation.get("subject"),
+                                 row.get("statistics") or {}))
+    return sorted(versions, key=lambda v: v["label"])
+
+
+def _pool(campaigns: list[dict]) -> dict:
+    sums: dict[str, dict] = {}
+    for c in campaigns:
+        for v in c["versions"]:
+            s = sums.setdefault(v["label"], {"recipients": 0, "delivered": 0, "clicks_unique": 0,
+                                             "conversion_uniques": 0, "conversion_value": 0.0})
+            s["recipients"] += v["recipients"]
+            s["delivered"] += v["delivered"]
+            s["clicks_unique"] += v["clicks_unique"]
+            s["conversion_uniques"] += v["orders"]
+            s["conversion_value"] += v["revenue"]
+    versions = [_version(lab, None, None, s) for lab, s in sorted(sums.items())]
+    sets = {}
+    for c in campaigns:
+        sets.setdefault(tuple(v["label"] for v in c["versions"]), []).append(c["id"])
+    common = max(sets, key=lambda k: len(sets[k]))
+    odd = [f"{cid} has versions {', '.join(k)}" for k, ids in sets.items() if k != common
+           for cid in ids]
+    return {"tests": len(campaigns), "versions": versions, "verdicts": _verdicts(versions),
+            "mismatched": odd}
+
+
+def _verdicts(versions: list[dict]) -> list[dict]:
+    if not versions:
+        return []
+    base = versions[0]
+    out = []
+    for v in versions[1:]:
+        verdict = _click_verdict(v["clicks_unique"], v["delivered"],
+                                 base["clicks_unique"], base["delivered"])
+        out.append({"version": v["label"], "against": base["label"], **verdict})
+    return out
+
+
+def _pct(rate) -> str:
+    return "n/a" if rate is None else f"{rate * 100:.1f}%"
+
+
+def _money(x) -> str:
+    return "n/a" if x is None else f"${x:,.2f}"
+
+
+def _print_table(versions: list[dict], with_subject: bool = True) -> None:
+    head = f"  {'Version':<8}"
+    if with_subject:
+        head += f"{'Subject':<34}"
+    head += f"{'Delivered':>11}{'Clicks':>9}{'Click rate':>12}{'Orders':>8}{'Revenue':>13}{'Rev/recipient':>15}"
+    print(head)
+    for v in versions:
+        line = f"  {v['label']:<8}"
+        if with_subject:
+            subject = (v["subject"] or "")[:32]
+            line += f"{subject:<34}"
+        line += (f"{v['delivered']:>11,}{v['clicks_unique']:>9,}{_pct(v['click_rate']):>12}"
+                 f"{v['orders']:>8,}{_money(v['revenue']):>13}{_money(v['revenue_per_recipient']):>15}")
+        print(line)
+
+
+def _print_verdicts(versions: list[dict], verdicts: list[dict]) -> None:
+    rates = {v["label"]: v["click_rate"] for v in versions}
+    for d in verdicts:
+        p = "" if d["p"] is None else (" (p<0.001)" if d["p"] < 0.001 else f" (p={d['p']:.2f})")
+        print(f"  {d['version']} vs {d['against']}, click rate: {_pct(rates[d['version']])} vs "
+              f"{_pct(rates[d['against']])}, {d['verdict']}{p}")
+
+
+@main.command("ab-results")
+@click.argument("campaign_ids", nargs=-1, required=True)
+@click.option("--conversion-metric", default=None,
+              help="Metric ID for orders and revenue (default: the Placed Order metric, Shopify first)")
+@click.pass_context
+def ab_results(ctx, campaign_ids, conversion_metric):
+    """Results of sent A/B tests, per version: click rate first, then orders and
+    revenue per recipient, and whether the click gap is a real difference.
+    Several campaign IDs also show the totals pooled across them."""
+    use_json = ctx.obj["json"]
+    call = ctx.obj["call"]
+    try:
+        views = []
+        for cid in campaign_ids:
+            view = _load(call, cid)
+            if not view.get("ab_test") and len(view["variations"]) < 2:
+                raise click.ClickException(f"{view['id']} is not an A/B test.")
+            if view["status"] != "sent":
+                raise click.ClickException(
+                    f"{view['id']} hasn't sent yet ({_status_label(view['status'])}).")
+            views.append(view)
+
+        metric = conversion_metric or _find_placed_order_metric(call)
+        if not metric:
+            raise click.ClickException(
+                "No Placed Order metric found. Pass --conversion-metric <metric id>.")
+
+        sent = {v["id"]: _parse_time(v["send_time"] or v["created"]) for v in views}
+        rows: dict[str, list] = {}
+        asked: set[str] = set()  # padded windows can overlap; ask for each campaign once
+        for start, end in _report_windows(list(sent.values()), datetime.now(timezone.utc)):
+            ids = [mid for mid, t in sent.items() if start <= t <= end and mid not in asked]
+            asked.update(ids)
+            for i in range(0, len(ids), REPORT_CHUNK):
+                chunk = ids[i:i + REPORT_CHUNK]
+                data = call("POST", "/api/campaign-values-reports/", body={"data": {
+                    "type": "campaign-values-report",
+                    "attributes": {
+                        "statistics": REPORT_STATS,
+                        "timeframe": {"start": start.isoformat(), "end": end.isoformat()},
+                        "conversion_metric_id": metric,
+                        "group_by": ["campaign_id", "campaign_message_id", "variation",
+                                     "variation_name"],
+                        "filter": f"contains-any(campaign_id,{json_module.dumps(chunk, separators=(',', ':'))})",
+                    }}})
+                for row in ((data.get("data") or {}).get("attributes") or {}).get("results", []):
+                    rows.setdefault((row.get("groupings") or {}).get("campaign_id"), []).append(row)
+
+        missing = [v["id"] for v in views if not rows.get(v["id"])]
+        if missing:
+            raise click.ClickException(
+                f"Klaviyo returned no results for {', '.join(missing)}. Nothing shown, "
+                "so no version reads as zero.")
+
+        campaigns = []
+        for view in views:
+            versions = _match_rows(view, rows[view["id"]])
+            campaigns.append({"id": view["id"], "name": view["name"],
+                              "sent": sent[view["id"]].isoformat(), "ab_test": view.get("ab_test"),
+                              "versions": versions, "verdicts": _verdicts(versions)})
+        pooled = _pool(campaigns) if len(campaigns) > 1 else None
+
+        if use_json:
+            output({"campaigns": campaigns, "pooled": pooled}, use_json=True)
+            return
+        for c in campaigns:
+            print(f"{c['name'] or c['id']} ({c['id']}), sent {c['sent'][:10]}")
+            if c["ab_test"]:
+                print(f"  {_settings_words(c['ab_test'])}")
+            _print_table(c["versions"])
+            _print_verdicts(c["versions"], c["verdicts"])
+            print()
+        if pooled:
+            print(f"Pooled across {pooled['tests']} tests:")
+            _print_table(pooled["versions"], with_subject=False)
+            _print_verdicts(pooled["versions"], pooled["verdicts"])
+            for line in pooled["mismatched"]:
+                print(f"  Warning: not the same versions as the other tests: {line}")
     except (AuthError, APIError) as e:
         raise click.ClickException(str(e))

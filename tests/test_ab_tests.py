@@ -186,3 +186,235 @@ def test_ab_test_rolls_back_when_klaviyo_keeps_a_plain_send(mock_build):
     assert result.exit_code != 0
     assert ("DELETE", "/api/campaign-variations/VB/") in [(c[0], c[1]) for c in calls]
     assert "static" in result.output
+
+
+# ---------------------------------------------------------------------------
+# ab-results
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timezone  # noqa: E402
+
+from klaviyo_cli.commands.ab_tests import _click_verdict, _label, _report_windows  # noqa: E402
+
+
+def _named(vid, name, **details):
+    v = _variation(vid=vid, **details)
+    v["attributes"]["definition"]["name"] = name
+    return v
+
+
+def _sent(mid="MSG1", sent="2026-03-10T15:00:00+00:00", variations=None, ab_test=CLICKS_EVEN,
+          status="sent"):
+    variations = variations or [_named("VA", "Variation A", subject="Long version"),
+                                _named("VB", "Variation B", subject="Short version")]
+    return _message(mid=mid, status=status, send_time=sent, variations=variations,
+                    ab_test=ab_test, send_strategy="content_variation", name=f"Test {mid}")
+
+
+def _row(mid, vid, vname, delivered, clicks, orders, revenue):
+    return {"groupings": {"campaign_id": mid, "campaign_message_id": mid,
+                          "variation": vid, "variation_name": vname},
+            "statistics": {"recipients": delivered, "delivered": delivered,
+                           "clicks_unique": clicks, "conversion_uniques": orders,
+                           "conversion_value": revenue,
+                           "revenue_per_recipient": revenue / delivered if delivered else 0}}
+
+
+def _report(*rows):
+    return {"data": {"type": "campaign-values-report", "attributes": {"results": list(rows)}}}
+
+
+METRICS = {"data": [{"id": "PO0", "attributes": {"name": "Placed Order", "integration": {"name": "API"}}},
+                    {"id": "PO1", "attributes": {"name": "Placed Order", "integration": {"name": "Shopify"}}}]}
+
+ROWS_1 = (_row("MSG1", "VA", "Variation A", 10000, 300, 20, 2000.0),
+          _row("MSG1", "VB", "Variation B", 10000, 200, 25, 2600.0))
+
+
+def test_label_from_names_and_position():
+    assert _label("Spring promo Variation B", 0) == "B"
+    assert _label("Version A", 1) == "A"
+    assert _label("C", 0) == "C"
+    assert _label("", 1) == "B"
+    assert _label(None, 0) == "A"
+    assert _label("Email variation", 2) == "C"
+
+
+def test_click_verdict():
+    assert _click_verdict(300, 10000, 200, 10000)["verdict"] == "real difference"
+    assert _click_verdict(99, 9644, 97, 9659)["verdict"] == "too close to call"
+    assert _click_verdict(10, 500, 20, 500)["verdict"] == "too small to read"
+    assert _click_verdict(50, 0, 40, 1000) == {"verdict": "too small to read", "p": None}
+
+
+def test_report_windows_split_over_a_year():
+    utc = timezone.utc
+    times = [datetime(2026, 6, 1, tzinfo=utc), datetime(2025, 1, 10, tzinfo=utc),
+             datetime(2025, 3, 1, tzinfo=utc)]
+    windows = _report_windows(times, now=datetime(2026, 12, 1, tzinfo=utc))
+    assert len(windows) == 2
+    assert windows[0] == (datetime(2025, 1, 9, tzinfo=utc), datetime(2025, 3, 3, tzinfo=utc))
+    assert windows[1][0] == datetime(2026, 5, 31, tzinfo=utc)
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_shows_click_rate_first_and_verdict(mock_build):
+    result, calls = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*ROWS_1)),
+    ], ["ab-results", "MSG1"])
+    assert result.exit_code == 0, result.output
+    attrs = _body(calls, "POST", "/api/campaign-values-reports/")["data"]["attributes"]
+    assert "variation" in attrs["group_by"]
+    assert attrs["filter"] == 'contains-any(campaign_id,["MSG1"])'
+    assert attrs["conversion_metric_id"] == "PO1"
+    assert result.output.index("Click rate") < result.output.index("Orders")
+    for text in ("3.0%", "2.0%", "real difference", "$2,600.00"):
+        assert text in result.output, text
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_pools_several_campaigns(mock_build):
+    result, calls = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("GET", "/api/campaign-messages/MSG2/"), _sent(mid="MSG2", sent="2026-03-20T15:00:00+00:00")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(
+            *ROWS_1,
+            _row("MSG2", "VA", "Variation A", 10000, 310, 21, 2100.0),
+            _row("MSG2", "VB", "Variation B", 10000, 190, 22, 2200.0))),
+    ], ["--json", "ab-results", "MSG1", "MSG2"])
+    assert result.exit_code == 0, result.output
+    assert sum(1 for c in calls if c[0] == "POST") == 1
+    import json
+    pooled = {v["label"]: v for v in json.loads(result.output)["pooled"]["versions"]}
+    assert pooled["A"]["delivered"] == 20000
+    assert pooled["A"]["clicks_unique"] == 610
+    assert pooled["B"]["revenue"] == 4800.0
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_pooled_block_in_text(mock_build):
+    result, _ = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("GET", "/api/campaign-messages/MSG2/"), _sent(mid="MSG2", sent="2026-03-20T15:00:00+00:00")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(
+            *ROWS_1,
+            _row("MSG2", "VA", "Variation A", 10000, 310, 21, 2100.0),
+            _row("MSG2", "VB", "Variation B", 10000, 190, 22, 2200.0))),
+    ], ["ab-results", "MSG1", "MSG2"])
+    assert result.exit_code == 0, result.output
+    assert "Pooled across 2 tests" in result.output
+    assert "20,000" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_makes_one_report_call_per_window(mock_build):
+    result, calls = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent(sent="2025-01-10T15:00:00+00:00")),
+        (("GET", "/api/campaign-messages/MSG2/"), _sent(mid="MSG2", sent="2026-02-14T15:00:00+00:00")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), [
+            _report(*ROWS_1),
+            _report(_row("MSG2", "VA", "Variation A", 10000, 310, 21, 2100.0),
+                    _row("MSG2", "VB", "Variation B", 10000, 190, 22, 2200.0))]),
+    ], ["ab-results", "MSG1", "MSG2"])
+    assert result.exit_code == 0, result.output
+    posts = [c[2]["data"]["attributes"] for c in calls if c[0] == "POST"]
+    assert len(posts) == 2
+    assert posts[0]["filter"] == 'contains-any(campaign_id,["MSG1"])'
+    assert posts[1]["filter"] == 'contains-any(campaign_id,["MSG2"])'
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_refuses_non_ab_and_unsent(mock_build):
+    plain = _message(status="sent", send_time="2026-03-10T15:00:00+00:00")
+    result, calls = _run(mock_build, [(("GET", "/api/campaign-messages/MSG1/"), plain)],
+                         ["ab-results", "MSG1"])
+    assert result.exit_code != 0
+    assert "not an A/B test" in result.output
+    assert not any(c[0] == "POST" for c in calls)
+    result, calls = _run(mock_build, [(("GET", "/api/campaign-messages/MSG1/"),
+                                       _sent(status="draft"))], ["ab-results", "MSG1"])
+    assert result.exit_code != 0
+    assert "hasn't sent yet" in result.output
+    assert not any(c[0] == "POST" for c in calls)
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_errors_when_report_has_no_rows_for_a_campaign(mock_build):
+    result, _ = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("GET", "/api/campaign-messages/MSG2/"), _sent(mid="MSG2", sent="2026-03-20T15:00:00+00:00")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*ROWS_1)),
+    ], ["ab-results", "MSG1", "MSG2"])
+    assert result.exit_code != 0
+    assert "MSG2" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_uses_conversion_metric_flag(mock_build):
+    result, calls = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("POST", "/api/campaign-values-reports/"), _report(*ROWS_1)),
+    ], ["ab-results", "MSG1", "--conversion-metric", "PO9"])
+    assert result.exit_code == 0, result.output
+    assert not any(c[1].startswith("/api/metrics") for c in calls)
+    assert _body(calls, "POST", "/api/campaign-values-reports/")["data"]["attributes"][
+        "conversion_metric_id"] == "PO9"
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_matches_rows_by_name_when_ids_differ(mock_build):
+    result, _ = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(
+            _row("MSG1", "OLD1", "Variation A", 10000, 300, 20, 2000.0),
+            _row("MSG1", "OLD2", "Variation B", 10000, 200, 25, 2600.0))),
+    ], ["--json", "ab-results", "MSG1"])
+    assert result.exit_code == 0, result.output
+    import json
+    versions = {v["label"]: v for v in json.loads(result.output)["campaigns"][0]["versions"]}
+    assert versions["A"]["subject"] == "Long version"
+    assert versions["A"]["clicks_unique"] == 300
+    assert versions["B"]["subject"] == "Short version"
+    assert versions["B"]["revenue"] == 2600.0
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_zero_delivered_shows_na(mock_build):
+    result, _ = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent()),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(
+            ROWS_1[0], _row("MSG1", "VB", "Variation B", 0, 0, 0, 0.0))),
+    ], ["ab-results", "MSG1"])
+    assert result.exit_code == 0, result.output
+    assert "n/a" in result.output
+    assert "too small to read" in result.output
+
+
+@patch("klaviyo_cli.cli.build_context")
+def test_ab_results_never_asks_for_a_campaign_twice_when_windows_touch(mock_build):
+    """Sends 360 and 361 days after the first: the padded windows overlap, and
+    each campaign must still be in exactly one report call (or its numbers double)."""
+    rows3 = [_row(m, v, n, 10000, 300, 20, 2000.0) for m in ("MSG1", "MSG2", "MSG3")
+             for v, n in (("VA", "Variation A"), ("VB", "Variation B"))]
+    result, calls = _run(mock_build, [
+        (("GET", "/api/campaign-messages/MSG1/"), _sent(sent="2025-01-01T15:00:00+00:00")),
+        (("GET", "/api/campaign-messages/MSG2/"), _sent(mid="MSG2", sent="2025-12-27T15:00:00+00:00")),
+        (("GET", "/api/campaign-messages/MSG3/"), _sent(mid="MSG3", sent="2025-12-28T15:00:00+00:00")),
+        (("GET", "/api/metrics/"), METRICS),
+        (("POST", "/api/campaign-values-reports/"), _report(*rows3)),
+    ], ["--json", "ab-results", "MSG1", "MSG2", "MSG3"])
+    assert result.exit_code == 0, result.output
+    asked = [c[2]["data"]["attributes"]["filter"] for c in calls if c[0] == "POST"]
+    assert sum(f.count('"MSG2"') for f in asked) == 1
+    assert sum(f.count('"MSG3"') for f in asked) == 1
+    import json
+    pooled = {v["label"]: v for v in json.loads(result.output)["pooled"]["versions"]}
+    assert pooled["A"]["delivered"] == 30000
