@@ -45,15 +45,17 @@ def _variation(vid="VAR1", channel="email", **details):
 
 
 def _message(mid="MSG1", status="draft", send_time=None, variations=None,
-             name="[09-20-2026] Trial Offer", container="CONT1", audience="AUD1"):
+             name="[09-20-2026] Trial Offer", container="CONT1", audience="AUD1",
+             ab_test=None, send_strategy=None):
     variations = variations if variations is not None else [_variation()]
+    strategy = send_strategy or ("static" if send_time else None)
     return {
         "data": {
             "type": "campaign-message", "id": mid,
             "attributes": {"created": "2026-09-01T10:00:00+00:00", "definition": {
-                "name": name, "status": status,
+                "name": name, "status": status, "ab_test": ab_test,
                 "send_options": {"send_time": send_time,
-                                 "send_strategy": "static" if send_time else None}}},
+                                 "send_strategy": strategy}}},
             "relationships": {
                 "campaign": {"data": {"type": "campaign", "id": container}},
                 "campaign-audience": {"data": {"type": "campaign-audience", "id": audience}},
@@ -875,3 +877,14 @@ def test_reschedule_needs_a_date_or_a_throttle(mock_build):
     result = CliRunner().invoke(main, ["reschedule", "MSG1"])
     assert result.exit_code != 0
     assert calls == []
+
+
+def test_message_view_carries_ab_test_and_variation_names():
+    from klaviyo_cli.commands.campaigns import _message_view
+    resp = _message(variations=[_variation(vid="VA"), _variation(vid="VB")],
+                    ab_test={"winner_metric": "clicks_unique", "winner_percentage": 0,
+                             "winner_wait_hours": 24})
+    resp["included"][1]["attributes"]["definition"]["name"] = "Variation A"
+    view = _message_view(resp)
+    assert view["ab_test"]["winner_metric"] == "clicks_unique"
+    assert view["variations"][0]["name"] == "Variation A"

@@ -29,7 +29,7 @@ DELETE_ALLOWED_PATHS = [
 ]
 
 CONFIRMABLE_DELETE_PATHS = re.compile(
-    r"^/api/(segments|lists|campaigns|campaign-messages|flows|flow-actions|forms)/([A-Za-z0-9_-]+)/?$"
+    r"^/api/(segments|lists|campaigns|campaign-messages|campaign-variations|flows|flow-actions|forms)/([A-Za-z0-9_-]+)/?$"
 )
 
 # Taking profiles off a list. The profiles themselves are kept. Opened by

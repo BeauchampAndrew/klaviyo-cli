@@ -92,3 +92,13 @@ def test_direct_upload_retries_429(mock_post, mock_sleep):
     out = DirectTransport("pk_test").upload("/api/image-upload/", files={"file": ("x", b"", "image/png")})
     assert out == {"data": {"id": "IMG1"}}
     assert mock_post.call_count == 2
+
+
+def test_campaign_variation_delete_needs_confirmation():
+    import pytest
+    from klaviyo_cli.transport import AuthError, confirmed_delete, ensure_delete_allowed
+    path = "/api/campaign-variations/01ABC/"
+    with pytest.raises(AuthError):
+        ensure_delete_allowed(path)
+    with confirmed_delete(path):
+        ensure_delete_allowed(path)  # no raise

@@ -129,8 +129,8 @@ def _status_label(status: str | None) -> str:
 
 
 def _variation_details(v: dict) -> dict:
-    details = (((v.get("attributes") or {}).get("definition") or {}).get("details") or {})
-    return {"id": v.get("id"), **details}
+    definition = ((v.get("attributes") or {}).get("definition") or {})
+    return {"id": v.get("id"), "name": definition.get("name"), **(definition.get("details") or {})}
 
 
 def _message_view(resp: dict) -> dict:
@@ -148,6 +148,7 @@ def _message_view(resp: dict) -> dict:
         "status": definition.get("status"),
         "send_time": (definition.get("send_options") or {}).get("send_time"),
         "send_strategy": (definition.get("send_options") or {}).get("send_strategy"),
+        "ab_test": definition.get("ab_test"),
         "created": attrs.get("created"),
         "variations": [_variation_details(i) for i in included
                        if i.get("type") == "campaign-variation"],
