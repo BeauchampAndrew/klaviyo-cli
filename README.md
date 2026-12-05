@@ -68,8 +68,12 @@ Uses API revision `2026-10-15`, where a campaign is a container of messages and 
 | `unschedule` | Take a scheduled campaign back to Draft, keeping its planned send time (never cancels: a cancelled campaign can't be rescheduled or deleted) |
 | `reschedule` | Move a scheduled or draft campaign to a new send time and/or gradual setting (`--throttle`, keeps the time when no `--date`) and schedule it; refuses past times and verifies the result |
 | `test-send` | Email a test of a campaign, flow email(s) (`--flow ID --email 1,3` or `all`, numbered as in `flow-detail`), or template (`--template`) to up to 5 addresses per batch. `--as-profile` fills merge tags from a real profile. Arrives as "<subject line> Preview" from Klaviyo Preview Mailer; Klaviyo allows 100 a day per account |
+| `ab-test` | Turn a draft campaign email into an A/B test: adds version B (its own subject and template, sender copied from A) and sets the test (`--winner clicks\|orders`, `--test-percent`, `--wait-hours`; default: whole list split evenly, winner by clicks). `--dry-run` shows the change first. Verifies, and removes version B again if any step fails |
+| `ab-results` | Results of any sent A/B test, per version: click rate first, then orders and revenue per recipient, and whether the click gap is a real difference. Several campaign IDs also show the totals pooled across them |
 | `campaign-performance` | Show campaign revenue and engagement metrics |
 | `metrics` | Show sent campaigns for a client within a date window |
+
+A/B tests: a test is one campaign message with two or more email variations plus A/B settings. Klaviyo can pick a winner by clicks, opens or orders, not revenue; `ab-test` offers clicks (the default) and orders. `test-send` sends every version. Klaviyo refuses the usual scheduling call for A/B tests, so `schedule` and `reschedule` schedule them through the message schedule endpoint and check the test survived. Change an A/B test's send time with `reschedule`, not `patch-campaign`: a draft's planned-date write turns the test into a plain send, so `patch-campaign` refuses it.
 
 ### Segments
 | Command | Description |
