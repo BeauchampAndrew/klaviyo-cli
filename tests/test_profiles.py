@@ -284,6 +284,12 @@ def test_unsubscribe_with_yes_posts_bulk_job(mock_build):
     assert "relationships" not in body["data"]
     profiles = body["data"]["attributes"]["profiles"]["data"]
     assert [p["attributes"]["email"] for p in profiles] == ["a@x.com", "b@y.com"]
+    # Klaviyo rejects the job without this ("'subscriptions' is a required
+    # field for the resource 'profile'"): each profile says which consent goes.
+    for p in profiles:
+        assert p["attributes"]["subscriptions"] == {
+            "email": {"marketing": {"consent": "UNSUBSCRIBED"}}
+        }
     assert "2 email(s)" in result.output
 
 
@@ -347,4 +353,8 @@ def test_unsubscribe_list_scoped(mock_build):
     body = calls[0][2]
     assert body["data"]["relationships"]["list"]["data"] == {
         "type": "list", "id": "LIST1"
+    }
+    profile = body["data"]["attributes"]["profiles"]["data"][0]
+    assert profile["attributes"]["subscriptions"] == {
+        "email": {"marketing": {"consent": "UNSUBSCRIBED"}}
     }

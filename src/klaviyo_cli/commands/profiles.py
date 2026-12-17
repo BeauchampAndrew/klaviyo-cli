@@ -109,7 +109,23 @@ def _suppression_body(job_type: str, addresses: list) -> dict:
     }
 
 
-def _print_job_result(result: dict, verb: str, count: int) -> None:
+def _unsubscribe_body(addresses: list) -> dict:
+    """Body for a profile-subscription-bulk-delete-job.
+
+    Unlike the suppression jobs, Klaviyo requires each profile to name the
+    consent it is revoking, or it rejects the whole job with "'subscriptions'
+    is a required field for the resource 'profile'".
+    """
+    body = _suppression_body("profile-subscription-bulk-delete-job", addresses)
+    for profile in body["data"]["attributes"]["profiles"]["data"]:
+        profile["attributes"]["subscriptions"] = {
+            "email": {"marketing": {"consent": "UNSUBSCRIBED"}}
+        }
+    return body
+
+
+def _print_job_result(result: dict, verb: str, count: int,
+                      accepted_hint: str = "Check `suppression-jobs` for status.") -> None:
     job = (result or {}).get("data") or {}
     job_id = job.get("id")
     status = (job.get("attributes") or {}).get("status")
@@ -117,7 +133,7 @@ def _print_job_result(result: dict, verb: str, count: int) -> None:
     if job_id:
         print(f"  Job [{job_id}] status: {status or '?'}")
     else:
-        print("  Accepted (202). Check `suppression-jobs` for status.")
+        print(f"  Accepted (202). {accepted_hint}")
 
 
 @main.command("suppress")
@@ -224,7 +240,7 @@ def unsubscribe(ctx, emails, file_path, list_id, yes):
         results = []
         for start in range(0, len(addresses), _UNSUBSCRIBE_BATCH):
             batch = addresses[start:start + _UNSUBSCRIBE_BATCH]
-            body = _suppression_body("profile-subscription-bulk-delete-job", batch)
+            body = _unsubscribe_body(batch)
             if list_id:
                 body["data"]["relationships"] = {
                     "list": {"data": {"type": "list", "id": list_id}}
@@ -236,7 +252,11 @@ def unsubscribe(ctx, emails, file_path, list_id, yes):
             output(results[0] if len(results) == 1 else {"jobs": results},
                    use_json=True)
         else:
-            _print_job_result(results[0], "Unsubscribe", len(addresses))
+            _print_job_result(
+                results[0], "Unsubscribe", len(addresses),
+                accepted_hint="Klaviyo applies it within seconds; check with "
+                              "`get-profile <email> --subscriptions`.",
+            )
             if len(results) > 1:
                 print(f"  Submitted as {len(results)} jobs of up to "
                       f"{_UNSUBSCRIBE_BATCH}.")
